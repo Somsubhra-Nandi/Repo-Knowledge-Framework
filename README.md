@@ -1,6 +1,6 @@
 # Polyglot GraphRAG MCP Server
 
-**Give AI agents deterministic, mathematical ground truth about your codebase.**
+**Give AI agents a queryable graph of your codebase: calls, imports, and HTTP routes, across languages.**
 
 ![Python](https://img.shields.io/badge/python-3.12-blue)
 ![Neo4j](https://img.shields.io/badge/neo4j-5.x-green)
@@ -12,9 +12,9 @@
 
 Cursor and Claude Code are excellent at writing code. They are terrible at *understanding* it.
 
-They use vector search over file chunks. That means they guess at call paths, confuse identically-named functions across modules, and hallucinate architecture details that don't exist in your repo. The larger the codebase, the worse it gets.
+They use vector search over file chunks, so they have to infer call paths and architecture from whatever text they happen to retrieve. The larger the codebase, the harder that gets.
 
-This server fixes that. It parses your entire repository into a deterministic property graph — every class, every method, every function call, every import, every HTTP route — and exposes 25 intelligent query tools to your AI agent via the Model Context Protocol. The agent stops guessing. It queries facts.
+This server parses your repository with Tree-sitter into a property graph of classes, methods, function calls, imports and HTTP routes, and exposes 24 query tools to your AI agent through the Model Context Protocol. The agent can ask the graph structural questions instead of reading whole files.
 
 ```
 React component → fetch('/api/users')
@@ -26,7 +26,8 @@ UserService.get_all()
 db.query("SELECT * FROM users")
 ```
 
-**Zero hallucinations. Across languages. Deterministic.**
+Every call edge carries a confidence score, and the score matters: in a measured sample, links at
+confidence 1.0 were 13/13 correct, but links at 0.9 were only 5/12 correct. See [BENCHMARKS.md](BENCHMARKS.md).
 
 ---
 
@@ -36,10 +37,10 @@ db.query("SELECT * FROM users")
 |---|---|---|---|
 | Cross-language call tracing | ❌ | ❌ | ✅ |
 | Frontend → Backend route stitching | ❌ | ❌ | ✅ |
-| Blast radius before refactoring | ❌ | Partial | ✅ Exact |
+| Blast radius before refactoring | ❌ | Partial | ✅ |
 | Dead code detection | ❌ | ❌ | ✅ |
 | Syntax-validated writes | ❌ | ❌ | ✅ |
-| Token-efficient context | ❌ | ❌ | ✅ 88% less |
+| Token-efficient context | ❌ | ❌ | ✅ [measured](BENCHMARKS.md) |
 | 15-language universal schema | ❌ | ❌ | ✅ |
 
 ---
@@ -82,13 +83,13 @@ Once connected, your agent can call tools like:
 
 ```
 trace_network_boundary("/api/users")
-→ Returns: React fetchUsers() → RouteCall → FastAPI get_users() → UserService.get_all() → db.query()
+→ Returns: frontend caller → RouteCall → backend handler → its downstream calls
 
-analyze_blast_radius("UserService.get_all")
-→ Returns: 12 affected methods, 3 frontend callers, 2 test files
+analyze_blast_radius("app.services.users.UserService.get_all")
+→ Returns: upstream callers with depth and path confidence, plus frontend callers of its endpoint
 
 find_dead_code()
-→ Returns: 7 unreferenced methods safe to delete
+→ Returns: methods with no incoming CALLS edges (candidates; check before deleting)
 ```
 
 ---
@@ -108,7 +109,7 @@ graphrag status --repo-id backend
 # Reset only one repo without touching the other
 graphrag reset --repo-id frontend
 
-# All MCP tools accept an optional repo_id parameter
+# Every MCP tool accepts an optional repo_id parameter (empty = all repos)
 trace_execution_flow("UserService.get_user", repo_id="backend")
 ```
 
@@ -138,7 +139,7 @@ trace_execution_flow("UserService.get_user", repo_id="backend")
 
 ---
 
-## The 25 Tools
+## The 24 Tools
 
 ### Group A — Discovery
 | Tool | What it does |
@@ -186,20 +187,46 @@ trace_execution_flow("UserService.get_user", repo_id="backend")
 
 ---
 
-## Token Efficiency
+## Measured Results
 
-The same architectural question answered two ways on a React + FastAPI project:
+Full method, every question, and the commands to reproduce: [BENCHMARKS.md](BENCHMARKS.md).
 
-| Approach | Est. Tokens | Method |
+**Tokens.** 28 realistic questions on 3 repos. For each question I compared the MCP tool output
+with the full files a developer would open to answer it (only the files containing the answer's
+functions, not the whole repo). Counted with `tiktoken` `cl100k_base`, which is OpenAI's
+tokenizer, so counts for Claude are approximate.
+
+| Repo | Graph answer correct / partial / wrong | Median token reduction, correct answers only (range) |
 |---|---|---|
-| Naive (dump all files into context) | ~630 | Raw file content |
-| Graph (3 MCP tool calls) | ~71 | Structured subgraph queries |
-| **Reduction** | **88.7%** | |
+| pallets/flask | 4 / 3 / 3 | 94.2% (52.9% to 97.2%) |
+| fastapi/full-stack-fastapi-template | 3 / 6 / 1 | 77.4% (52.9% to 83.5%) |
+| 4-file test fixture | 6 / 2 / 0 | −215.8%: the graph output is *larger* than tiny files |
 
-Run the benchmark yourself after ingesting a repo:
+**Call-link precision.** 50 CALLS edges sampled with a fixed seed from Flask and checked by hand:
+
+| Confidence | 1.0 | 0.9 | 0.7 | 0.2 (correctly left unresolved) |
+|---|---|---|---|---|
+| Precision | 13/13 (100%) | 5/12 (42%) | 9/11 (82%) | 11/12 (92%) |
+
+**Parsing.** 3,748 files across the 4 repos: 0 parse failures. 54 files have Tree-sitter error nodes,
+all from template syntax, a CSS grammar limitation, or deliberately broken fixtures.
+
+**Scale.** Django (3,471 files): first ingest took 1 h 46 min (1.83 s per file, almost all of it in the graph-write phase); a second run on unchanged code skipped all 3,471 files in 15 s. Details in [BENCHMARKS.md](BENCHMARKS.md).
+
 ```bash
-python scripts/benchmark_tokens.py
+python scripts/benchmark_tokens.py      # token benchmark
+python scripts/parse_health.py REPO...  # parse health
+python scripts/sample_call_edges.py --repo-id ID --repo-root PATH  # edge sample for review
 ```
+
+### Known limitations (found while measuring)
+
+- Cross-language stitching only finds literal `fetch`/`axios` calls. Generated API clients
+  (e.g. `client.get({url: ...})`) aren't detected.
+- FastAPI router prefixes and Flask routes without `methods=[...]` are missed.
+- `map_third_party_deps` / `estimate_migration_cost` return nothing (no `Package` nodes are written).
+- Receiver-stripped call links (confidence 0.9) are often wrong. Filter with `min_confidence`
+  when precision matters.
 
 ---
 
@@ -213,7 +240,7 @@ Four layers, each with one job:
 
 **3. Deterministic Graph** — Neo4j stores the schema as a property graph. A post-processing stitch pass matches frontend `fetch('/api/users')` calls to backend `@app.get('/api/users')` handlers and writes `[:ROUTES_TO]` edges across language boundaries.
 
-**4. MCP Context Server** — FastMCP wraps 25 Cypher queries as simple Python functions and exposes them to any MCP-compatible agent. The agent gets precise, minimal subgraphs — not raw file dumps.
+**4. MCP Context Server** — FastMCP wraps 24 graph tools as simple Python functions and exposes them to any MCP-compatible agent. The agent gets precise, minimal subgraphs — not raw file dumps.
 
 ---
 

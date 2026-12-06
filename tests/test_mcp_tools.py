@@ -1,6 +1,8 @@
 import importlib
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from graphrag.mcp.tools.discovery import (
     explore_architecture,
     find_by_fqn,
@@ -31,8 +33,12 @@ def test_get_driver_is_lazy_and_cached() -> None:
 
     with patch("neo4j.GraphDatabase.driver", return_value=fake_driver) as mock_driver:
         server = importlib.reload(importlib.import_module("graphrag.mcp.server"))
-        first = server._get_driver()
-        second = server._get_driver()
+        try:
+            first = server._get_driver()
+            second = server._get_driver()
+        finally:
+            # Don't leak the fake driver into later tests that hit real Neo4j.
+            server._driver = None
 
     assert first is fake_driver
     assert second is fake_driver
@@ -259,10 +265,69 @@ def test_query_graph_raw_rejects_merge() -> None:
 def test_query_graph_raw_allows_match() -> None:
     from graphrag.mcp.server import query_graph_raw
 
-    with patch("graphrag.mcp.server._run_records", return_value=[]):
+    with patch("graphrag.mcp.server._run_records_read_only", return_value=[]):
         result = query_graph_raw("MATCH (n) RETURN n LIMIT 1")
     assert "results" in result
     assert "error" not in result
+
+
+def test_query_graph_raw_allows_calls_relationship() -> None:
+    from graphrag.mcp.server import query_graph_raw
+
+    rows = [{"caller": "a.f", "callee": "a.g"}]
+    with patch("graphrag.mcp.server._run_records_read_only", return_value=rows) as mock_run:
+        result = query_graph_raw(
+            "MATCH (a:Method)-[:CALLS]->(b:Method) RETURN a.fqn AS caller, b.fqn AS callee"
+        )
+    assert "error" not in result
+    assert result["results"] == rows
+    mock_run.assert_called_once()
+
+
+def test_query_graph_raw_allows_offset_and_property_names() -> None:
+    from graphrag.mcp.server import query_graph_raw
+
+    with patch("graphrag.mcp.server._run_records_read_only", return_value=[]):
+        result = query_graph_raw(
+            "MATCH (m:Method) WHERE m.created_at IS NULL "
+            "RETURN m.fqn ORDER BY m.fqn OFFSET 10 LIMIT 5"
+        )
+    assert "error" not in result
+
+
+@pytest.mark.parametrize(
+    "cypher",
+    [
+        "CREATE (n:Test) RETURN n",
+        "MERGE (n:Test {name: 'x'}) RETURN n",
+        "MATCH (n:Test) DELETE n",
+        "MATCH (n:Test) DETACH DELETE n",
+        "MATCH (n:Method) SET n.name = 'x'",
+        "match (n) create (m:Test)",
+    ],
+)
+def test_query_graph_raw_refuses_writes_without_running(cypher: str) -> None:
+    from graphrag.mcp.server import query_graph_raw
+
+    with patch("graphrag.mcp.server._run_records_read_only") as mock_run:
+        result = query_graph_raw(cypher)
+    assert "error" in result
+    mock_run.assert_not_called()
+
+
+def test_query_graph_raw_runs_in_read_mode_session() -> None:
+    from neo4j import READ_ACCESS
+
+    server = importlib.import_module("graphrag.mcp.server")
+    driver = MagicMock()
+    session = driver.session.return_value.__enter__.return_value
+    session.execute_read.return_value = []
+    with patch.object(server, "_get_driver", return_value=driver):
+        result = server.query_graph_raw("MATCH (n) RETURN n LIMIT 1")
+    assert "error" not in result
+    driver.session.assert_called_once_with(default_access_mode=READ_ACCESS)
+    session.execute_read.assert_called_once()
+    session.run.assert_not_called()
 
 
 def test_scaffold_polyglot_feature_returns_two_files() -> None:
