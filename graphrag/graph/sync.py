@@ -156,8 +156,41 @@ def auto_sync_graph(file_path: str) -> SyncResult:
     )
 
 
-def safe_write_file(file_path: str, content: str) -> WriteResult:
-    """Validate syntax, write a file, and synchronize the graph."""
+def _write_root() -> Path:
+    """Directory that safe_write_file may write into (REPO_ROOT_PATH, else cwd)."""
+    return Path(os.getenv("REPO_ROOT_PATH") or Path.cwd())
+
+
+def resolve_within_root(file_path: str, repo_root: str | Path) -> Path | None:
+    """
+    Return the real path of file_path if it lies inside repo_root, else None.
+
+    Relative paths are taken relative to repo_root. Both sides are resolved with
+    realpath, so `..` segments and symlinks (to dirs or files) cannot escape.
+    """
+    root = Path(os.path.realpath(repo_root))
+    candidate = Path(file_path)
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    real = Path(os.path.realpath(candidate))
+    if real == root or root not in real.parents:
+        return None
+    return real
+
+
+def safe_write_file(file_path: str, content: str, repo_root: str | Path | None = None) -> WriteResult:
+    """Validate syntax, write a file inside the repo root, and synchronize the graph."""
+    root = repo_root if repo_root is not None else _write_root()
+    target = resolve_within_root(file_path, root)
+    if target is None:
+        return WriteResult(
+            success=False,
+            file_path=file_path,
+            message=f"Refused: path is outside the repository root {Path(root)}",
+            syntax_errors=[],
+            graph_updated=False,
+        )
+
     syntax_errors = validate_syntax(file_path, content)
     if syntax_errors:
         return WriteResult(
@@ -168,10 +201,9 @@ def safe_write_file(file_path: str, content: str) -> WriteResult:
             graph_updated=False,
         )
 
-    target = Path(file_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
-    sync_result = auto_sync_graph(file_path)
+    sync_result = auto_sync_graph(str(target))
 
     return WriteResult(
         success=True,
