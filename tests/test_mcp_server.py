@@ -97,3 +97,23 @@ def test_get_file_context_has_required_keys_when_found() -> None:
         assert "imports" in result
         assert isinstance(result["classes"], list)
         assert isinstance(result["methods"], list)
+
+
+def test_read_only_session_refuses_writes_even_without_keyword_filter() -> None:
+    """The READ-mode transaction is the real guard; Neo4j must reject the write."""
+    from graphrag.mcp.server import _run_records, _run_records_read_only
+
+    result = _run_records_read_only("CREATE (n:ReadOnlyProbe) RETURN n")
+    assert isinstance(result, dict) and "error" in result
+    count = _run_records("MATCH (n:ReadOnlyProbe) RETURN count(n) AS c")
+    assert count == [{"c": 0}]
+
+
+def test_query_graph_raw_runs_calls_query_against_neo4j() -> None:
+    from graphrag.mcp.server import query_graph_raw
+
+    result = query_graph_raw(
+        "MATCH (a:Method)-[r:CALLS]->(b:Method) RETURN count(r) AS n ORDER BY n SKIP 0 LIMIT 1"
+    )
+    assert "error" not in result
+    assert result["row_count"] == 1

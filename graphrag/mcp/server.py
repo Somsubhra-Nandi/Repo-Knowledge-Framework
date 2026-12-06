@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from neo4j import Driver, GraphDatabase, Record
+from neo4j import READ_ACCESS, Driver, GraphDatabase, Record
 
 from graphrag.graph.sync import (
     auto_sync_graph as _auto_sync_graph_impl,
@@ -82,6 +82,21 @@ def _run_records(cypher: str, **parameters: Any) -> list[dict[str, Any]] | dict[
             return _records_to_dicts(session.run(cypher, **parameters))
     except Exception as exc:  # noqa: BLE001
         return _error_response(exc)
+
+
+def _run_records_read_only(
+    cypher: str, **parameters: Any
+) -> list[dict[str, Any]] | dict[str, str]:
+    """Run a query in a READ-mode managed transaction; Neo4j rejects any write."""
+
+    def _work(tx: Any) -> list[dict[str, Any]]:
+        return _records_to_dicts(tx.run(cypher, **parameters))
+
+    try:
+        with _get_driver().session(default_access_mode=READ_ACCESS) as session:
+            return session.execute_read(_work)
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"Query failed: {exc}"}
 
 
 def _run_single(cypher: str, **parameters: Any) -> dict[str, Any] | dict[str, str]:
@@ -1265,6 +1280,12 @@ def auto_sync_graph(file_path: str) -> dict[str, Any]:
     )
 
 
+_WRITE_KEYWORD_RE = re.compile(
+    r"\b(CREATE|MERGE|SET|DELETE|DETACH|REMOVE|DROP|FOREACH|LOAD|CALL)\b",
+    re.IGNORECASE,
+)
+
+
 @mcp.tool()
 def query_graph_raw(cypher: str) -> dict[str, Any]:
     """
@@ -1275,19 +1296,10 @@ def query_graph_raw(cypher: str) -> dict[str, Any]:
     Args:
         cypher: A read-only Cypher query string.
     """
-    write_keywords = {
-        "CREATE",
-        "MERGE",
-        "SET",
-        "DELETE",
-        "DETACH",
-        "REMOVE",
-        "DROP",
-        "CALL",
-        "LOAD",
-    }
-    upper_cypher = cypher.upper()
-    if any(keyword in upper_cypher for keyword in write_keywords):
+    # Primary guard: the query runs in a READ-mode transaction, so Neo4j itself
+    # refuses writes. This word-boundary check is a second layer that gives a
+    # clear error early (and does not trip on CALLS or OFFSET).
+    if _WRITE_KEYWORD_RE.search(cypher):
         return {
             "error": (
                 "Write operations are not permitted in query_graph_raw. "
@@ -1295,7 +1307,7 @@ def query_graph_raw(cypher: str) -> dict[str, Any]:
             )
         }
 
-    rows = _run_records(cypher)
+    rows = _run_records_read_only(cypher)
     if isinstance(rows, dict):
         return rows
 
