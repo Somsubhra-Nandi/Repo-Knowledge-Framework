@@ -1,121 +1,193 @@
 """
-Token efficiency benchmark.
-Compares naive context injection vs MCP graph queries
-for the same architectural question.
+Token benchmark: graph (MCP tool output) vs. baseline (files a developer would open).
+
+For every question in scripts/benchmark_questions.py:
+  graph    = the text the MCP server returns for each tool call that answers it,
+             obtained through FastMCP's own call_tool (the exact text an agent receives).
+  baseline = full contents of the files containing the subject and the functions in
+             the ground-truth answer (not the whole repo).
+
+Tokens are counted with tiktoken's cl100k_base encoding. That is OpenAI's tokenizer,
+so counts for Claude are approximate.
+
+Prerequisites (repo must be ingested under the repo_id used here):
+    graphrag ingest tests/fixtures/fullstack_app --repo-id bench_fixture
+    graphrag ingest .bench/repos/full-stack-fastapi-template --repo-id bench_fastapi_tpl
+    graphrag ingest .bench/repos/flask --repo-id bench_flask
+
+Usage:
+    python scripts/benchmark_tokens.py [--repos fixture flask ...] [--dump DIR] [--json out.json]
 """
 
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import re
+import statistics
 import sys
 from pathlib import Path
+from typing import Any
 
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
+import tiktoken
 from dotenv import load_dotenv
+
+from graphrag.ingestion.walker import RepoWalker
+from scripts.benchmark_questions import REPOS
 
 load_dotenv()
 
-QUESTION = (
-    "A bug is reported on the /api/users endpoint. "
-    "Trace the full execution path from the React component "
-    "to the database and identify which functions could be responsible."
+ENCODING = tiktoken.get_encoding("cl100k_base")
+TOKENIZER_NOTE = (
+    "Tokenizer: tiktoken cl100k_base (OpenAI). Counts for Claude's tokenizer are approximate."
 )
 
-FIXTURE_FILES = [
-    "tests/fixtures/fullstack_app/backend/main.py",
-    "tests/fixtures/fullstack_app/backend/users.py",
-    "tests/fixtures/fullstack_app/frontend/UserComponent.tsx",
-    "tests/fixtures/fullstack_app/frontend/api.ts",
-]
+
+def count_tokens(text: str) -> int:
+    return len(ENCODING.encode(text, disallowed_special=()))
 
 
-def count_tokens_approx(text: str) -> int:
-    """Approximate token count: ~4 chars per token."""
-    return len(text) // 4
+def _module_prefix(repo_root: Path, relative_file: str) -> str:
+    # Mirrors graphrag.parser.factory.parse_file: module = absolute path without suffix, "/" -> "."
+    absolute = (repo_root / relative_file).resolve()
+    return absolute.with_suffix("").as_posix().replace("/", ".")
 
 
-def naive_context() -> str:
-    """Naive approach: dump all file contents."""
-    parts = [f"Question: {QUESTION}\n\n"]
-    for file_path in FIXTURE_FILES:
-        try:
-            content = Path(file_path).read_text(encoding="utf-8")
-            parts.append(f"=== {file_path} ===\n{content}\n\n")
-        except FileNotFoundError:
-            parts.append(f"=== {file_path} === [NOT FOUND]\n\n")
+def expand_fqns(value: Any, repo_root: Path) -> Any:
+    """Expand "@rel/path.py::Name" into the absolute-path FQN the ingester produces."""
+    if isinstance(value, str) and value.startswith("@"):
+        relative_file, name = value[1:].split("::", 1)
+        return f"{_module_prefix(repo_root, relative_file)}.{name}"
+    if isinstance(value, dict):
+        return {key: expand_fqns(item, repo_root) for key, item in value.items()}
+    return value
+
+
+def resolve_baseline_files(spec: list[str] | str, repo_root: Path) -> list[str]:
+    if isinstance(spec, list):
+        return spec
+    if spec.startswith("IMPORTERS:"):
+        package = spec.split(":", 1)[1]
+        pattern = re.compile(rf"^\s*(from|import)\s+{re.escape(package)}\b", re.MULTILINE)
+        files = []
+        for path in RepoWalker(str(repo_root)).discover():
+            if path.endswith(".py") and pattern.search(Path(path).read_text(encoding="utf-8")):
+                files.append(Path(path).relative_to(repo_root.resolve()).as_posix())
+        return files
+    raise ValueError(f"Unknown baseline spec: {spec}")
+
+
+def baseline_context(files: list[str], repo_root: Path) -> str:
+    parts = []
+    for relative_file in files:
+        content = (repo_root / relative_file).read_text(encoding="utf-8")
+        parts.append(f"=== {relative_file} ===\n{content}\n")
     return "".join(parts)
 
 
-def graph_context() -> str:
-    """Graph approach: use MCP tools."""
-    sys.path.insert(0, str(Path(__file__).parent.parent))
-    from graphrag.mcp.server import (
-        find_data_lineage,
-        trace_execution_flow,
-        trace_network_boundary,
+async def call_tool_text(name: str, arguments: dict[str, Any]) -> str:
+    from graphrag.mcp.server import mcp
+
+    result = await mcp.call_tool(name, arguments)
+    # mcp>=1.10 returns (content_blocks, structured); older versions return the blocks only.
+    blocks = result[0] if isinstance(result, tuple) else result
+    return "\n".join(block.text for block in blocks if hasattr(block, "text"))
+
+
+async def graph_context(calls: list[tuple[str, dict]], repo_root: Path, repo_id: str) -> str:
+    outputs = []
+    for tool_name, kwargs in calls:
+        arguments = {**expand_fqns(kwargs, repo_root), "repo_id": repo_id}
+        outputs.append(await call_tool_text(tool_name, arguments))
+    return "\n".join(outputs)
+
+
+def _summary(values: list[float]) -> str:
+    return (
+        f"median {statistics.median(values):.1f}%, "
+        f"range {min(values):.1f}% to {max(values):.1f}%"
     )
 
-    parts = [f"Question: {QUESTION}\n\n"]
 
-    result1 = trace_network_boundary("/api/users")
-    chains = result1.get("chains", [])
-    parts.append("MCP graph trace:\n")
+async def run(repo_names: list[str], dump_dir: Path | None) -> dict[str, Any]:
+    from graphrag.mcp.server import mcp
 
-    if chains:
-        chain = chains[0]
-        frontend = chain["frontend"]
-        route_call = chain["route_call"]
-        backend_handler = chain["backend_handler"]
-        handler_fqn = backend_handler["fqn"]
+    if type(mcp).__module__.startswith("graphrag"):
+        raise SystemExit("The real MCP SDK is not installed (pip install 'mcp[cli]>=1.0.0,<2').")
 
-        parts.append(
-            f"{frontend['method_name']} -> "
-            f"{route_call['http_method']} {route_call['path']} -> "
-            f"{backend_handler['name']}\n"
+    report: dict[str, Any] = {"tokenizer": "cl100k_base", "repos": {}}
+    for repo_name in repo_names:
+        config = REPOS[repo_name]
+        repo_root = (PROJECT_ROOT / config["path"]).resolve()
+        rows = []
+        for question in config["questions"]:
+            files = resolve_baseline_files(question["baseline_files"], repo_root)
+            graph_text = await graph_context(question["calls"], repo_root, config["repo_id"])
+            base_text = baseline_context(files, repo_root)
+            graph_tokens = count_tokens(graph_text)
+            base_tokens = count_tokens(base_text)
+            rows.append(
+                {
+                    "id": question["id"],
+                    "question": question["question"],
+                    "tools": [name for name, _ in question["calls"]],
+                    "baseline_file_count": len(files),
+                    "graph_tokens": graph_tokens,
+                    "baseline_tokens": base_tokens,
+                    "reduction_pct": round((1 - graph_tokens / base_tokens) * 100, 1),
+                    "verdict": question["verdict"][0],
+                    "verdict_note": question["verdict"][1],
+                }
+            )
+            if dump_dir is not None:
+                out = dump_dir / repo_name
+                out.mkdir(parents=True, exist_ok=True)
+                (out / f"{question['id']}.graph.json").write_text(graph_text, encoding="utf-8")
+                (out / f"{question['id']}.baseline_files.txt").write_text(
+                    "\n".join(files) + "\n", encoding="utf-8"
+                )
+        report["repos"][repo_name] = {"path": config["path"], "repo_id": config["repo_id"], "rows": rows}
+    return report
+
+
+def print_report(report: dict[str, Any]) -> None:
+    print(TOKENIZER_NOTE)
+    for repo_name, data in report["repos"].items():
+        rows = data["rows"]
+        print(f"\n== {repo_name} ({data['path']}, repo_id={data['repo_id']})")
+        print(
+            f"  {'id':<5} {'graph':>7} {'baseline':>9} {'files':>5} {'reduction':>10}  "
+            f"{'verdict*':<8} tools"
         )
-
-        result2 = trace_execution_flow(handler_fqn, max_depth=3)
-        parts.append(f"downstream_count: {result2.get('total_nodes', 0)}\n")
-
-        result3 = find_data_lineage(handler_fqn, max_depth=4)
-        db_nodes = [
-            node["fqn"]
-            for node in result3.get("lineage", [])
-            if node.get("is_db_interaction")
-        ]
-        parts.append(f"db_interaction_count: {len(db_nodes)}\n")
-    else:
-        parts.append("chains: 0\n")
-
-    return "".join(parts)
+        for row in rows:
+            print(
+                f"  {row['id']:<5} {row['graph_tokens']:>7} {row['baseline_tokens']:>9} "
+                f"{row['baseline_file_count']:>5} {row['reduction_pct']:>9.1f}%  "
+                f"{row['verdict']:<8} {', '.join(row['tools'])}"
+            )
+        reductions = [row["reduction_pct"] for row in rows]
+        correct = [row["reduction_pct"] for row in rows if row["verdict"] == "correct"]
+        print(f"  reduction, all {len(rows)} questions: {_summary(reductions)}")
+        if correct:
+            print(f"  reduction, {len(correct)} answered correctly: {_summary(correct)}")
+    print("\n* verdict = manual review of graph output vs. ground truth (benchmark_questions.py)")
 
 
 def main() -> None:
-    print("=" * 60)
-    print("GraphRAG Token Efficiency Benchmark")
-    print("=" * 60)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    parser.add_argument("--repos", nargs="+", default=list(REPOS), choices=list(REPOS))
+    parser.add_argument("--dump", type=Path, help="Write each graph output and baseline file list here")
+    parser.add_argument("--json", type=Path, help="Write the results as JSON")
+    args = parser.parse_args()
 
-    naive = naive_context()
-    naive_tokens = count_tokens_approx(naive)
-    print("\nNaive (raw file dump):")
-    print(f"  Characters : {len(naive):,}")
-    print(f"  Est. tokens: {naive_tokens:,}")
-
-    try:
-        graph = graph_context()
-        graph_tokens = count_tokens_approx(graph)
-        print("\nGraph (MCP tool queries):")
-        print(f"  Characters : {len(graph):,}")
-        print(f"  Est. tokens: {graph_tokens:,}")
-
-        if naive_tokens > 0:
-            reduction = (1 - graph_tokens / naive_tokens) * 100
-            print(f"\nToken reduction: {reduction:.1f}%")
-            print(f"Multiplier    : {naive_tokens / max(graph_tokens, 1):.1f}x more efficient")
-    except Exception as exc:  # noqa: BLE001
-        print(f"\nGraph query failed (Neo4j may not be running): {exc}")
-        print(
-            "Run 'docker compose up neo4j -d' and "
-            "'graphrag ingest tests/fixtures/fullstack_app' first."
-        )
-
-    print("\n" + "=" * 60)
+    report = asyncio.run(run(args.repos, args.dump))
+    print_report(report)
+    if args.json:
+        args.json.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":
