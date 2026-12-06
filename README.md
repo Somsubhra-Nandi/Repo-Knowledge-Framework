@@ -211,7 +211,7 @@ tokenizer, so counts for Claude are approximate.
 **Parsing.** 3,748 files across the 4 repos: 0 parse failures. 54 files have Tree-sitter error nodes,
 all from template syntax, a CSS grammar limitation, or deliberately broken fixtures.
 
-**Scale.** SCALE_LINE
+**Scale.** Django (3,471 files): first ingest took 1 h 46 min (1.83 s per file, almost all of it in the graph-write phase); a second run on unchanged code skipped all 3,471 files in 15 s. Details in [BENCHMARKS.md](BENCHMARKS.md).
 
 ```bash
 python scripts/benchmark_tokens.py      # token benchmark

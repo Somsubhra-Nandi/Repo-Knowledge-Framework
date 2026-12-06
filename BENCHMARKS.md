@@ -294,7 +294,30 @@ What goes wrong:
 
 ## 4. Size test (1,000+ files)
 
-DJANGO_SECTION
+Repo: [django/django](https://github.com/django/django) at commit `6627fe5101667a292bc47f62f37edc49eb593207`,
+ingested into an empty `bench_django` namespace on an Apple M4 (10 cores, 24 GB RAM) with Neo4j 5.26 in Docker.
+Nothing else was using the machine or the database during either run. Timings are `/usr/bin/time -p` wall clock.
+
+| Run | Files found | Parsed | Skipped (unchanged) | Failed | Wall time | Time per file |
+|---|---|---|---|---|---|---|
+| 1 (empty namespace) | 3,471 | 3,471 | 0 | 0 | 6,336 s (1 h 46 min) | 1.83 s |
+| 2 (no changes) | 3,471 | 0 | 3,471 | 0 | 14.8 s | 0.004 s |
+
+Run 1 wrote 64,696 nodes and 129,995 CALLS edges. Almost all of the time is the write phase: a Tree-sitter
+parse of the same 3,471 files on its own (`scripts/parse_health.py .bench/repos/django`) takes 4.6 s. Of the
+6,336 s wall time, 2,364 s was CPU in the ingest process (call resolution and building the write
+queries) and the rest was waiting, mostly on Neo4j, which receives the writes one file at a time. A first
+ingest of a repo this size is a batch job, not an interactive one. Re-running on unchanged code is fast
+because each file's SHA-256 is compared with the stored hash before anything is parsed.
+
+Reproduce:
+
+```bash
+git clone https://github.com/django/django .bench/repos/django
+git -C .bench/repos/django checkout 6627fe5101667a292bc47f62f37edc49eb593207
+/usr/bin/time -p graphrag ingest .bench/repos/django --repo-id bench_django --quiet   # run 1
+/usr/bin/time -p graphrag ingest .bench/repos/django --repo-id bench_django --quiet   # run 2
+```
 
 ---
 
