@@ -33,8 +33,12 @@ def test_get_driver_is_lazy_and_cached() -> None:
 
     with patch("neo4j.GraphDatabase.driver", return_value=fake_driver) as mock_driver:
         server = importlib.reload(importlib.import_module("graphrag.mcp.server"))
-        first = server._get_driver()
-        second = server._get_driver()
+        try:
+            first = server._get_driver()
+            second = server._get_driver()
+        finally:
+            # Don't leak the fake driver into later tests that hit real Neo4j.
+            server._driver = None
 
     assert first is fake_driver
     assert second is fake_driver
