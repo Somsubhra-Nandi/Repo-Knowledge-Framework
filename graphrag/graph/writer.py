@@ -229,7 +229,11 @@ class Neo4jWriter:
         resolver: CallResolver,
     ) -> None:
         for call in calls:
-            resolved_call = resolver.resolve(callee_name=call.callee_name, line=call.line)
+            resolved_call = resolver.resolve(
+                callee_name=call.callee_name,
+                line=call.line,
+                caller_fqn=method_fqn,
+            )
             tx.run(
                 """
                 MERGE (caller:Method {fqn: $caller_fqn, repo_id: $repo_id})
