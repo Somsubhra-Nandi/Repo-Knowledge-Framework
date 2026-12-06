@@ -181,4 +181,4 @@ def test_safe_write_file_writes_inside_root(tmp_path: Path) -> None:
         result = safe_write_file("pkg/ok.py", "x = 1\n", repo_root=root)
     assert result.success is True
     assert (root / "pkg" / "ok.py").read_text(encoding="utf-8") == "x = 1\n"
-    mock_sync.assert_called_once_with(os.path.realpath(root / "pkg" / "ok.py"))
+    mock_sync.assert_called_once_with(os.path.realpath(root / "pkg" / "ok.py"), repo_id="default")

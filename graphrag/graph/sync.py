@@ -108,9 +108,9 @@ def _neo4j_credentials() -> tuple[str, str, str]:
     )
 
 
-def auto_sync_graph(file_path: str) -> SyncResult:
+def auto_sync_graph(file_path: str, repo_id: str = "default") -> SyncResult:
     """Re-parse one file and synchronize its class/method nodes in Neo4j."""
-    parsed_file = parse_file(file_path)
+    parsed_file = parse_file(file_path, repo_id)
     new_fqns = {item.fqn for item in parsed_file.classes} | {item.fqn for item in parsed_file.methods}
     uri, username, password = _neo4j_credentials()
     driver = GraphDatabase.driver(uri, auth=(username, password))
@@ -120,10 +120,11 @@ def auto_sync_graph(file_path: str) -> SyncResult:
             records = session.run(
                 """
                 MATCH (n)
-                WHERE (n:Method OR n:Class) AND n.file = $file_path
+                WHERE (n:Method OR n:Class) AND n.file = $file_path AND n.repo_id = $repo_id
                 RETURN n.fqn AS fqn, labels(n)[0] AS label
                 """,
                 file_path=file_path,
+                repo_id=repo_id,
             )
             existing_fqns = {str(record["fqn"]) for record in records if record["fqn"] is not None}
 
@@ -132,15 +133,16 @@ def auto_sync_graph(file_path: str) -> SyncResult:
                 session.run(
                     """
                     MATCH (n)
-                    WHERE n.fqn = $fqn
+                    WHERE n.fqn = $fqn AND n.repo_id = $repo_id
                     DETACH DELETE n
                     """,
                     fqn=fqn,
+                    repo_id=repo_id,
                 )
     finally:
         driver.close()
 
-    writer = Neo4jWriter(uri=uri, username=username, password=password)
+    writer = Neo4jWriter(uri=uri, username=username, password=password, repo_id=repo_id)
     try:
         writer.ingest_file(parsed_file)
     finally:
@@ -178,7 +180,12 @@ def resolve_within_root(file_path: str, repo_root: str | Path) -> Path | None:
     return real
 
 
-def safe_write_file(file_path: str, content: str, repo_root: str | Path | None = None) -> WriteResult:
+def safe_write_file(
+    file_path: str,
+    content: str,
+    repo_root: str | Path | None = None,
+    repo_id: str = "default",
+) -> WriteResult:
     """Validate syntax, write a file inside the repo root, and synchronize the graph."""
     root = repo_root if repo_root is not None else _write_root()
     target = resolve_within_root(file_path, root)
@@ -203,7 +210,7 @@ def safe_write_file(file_path: str, content: str, repo_root: str | Path | None =
 
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
-    sync_result = auto_sync_graph(str(target))
+    sync_result = auto_sync_graph(str(target), repo_id=repo_id)
 
     return WriteResult(
         success=True,

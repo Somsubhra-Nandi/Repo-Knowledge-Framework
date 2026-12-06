@@ -126,7 +126,7 @@ def _safe_depth(value: int, default: int) -> int:
 
 
 @mcp.tool()
-def explore_architecture(repo_root: str = "") -> dict[str, Any]:
+def explore_architecture(repo_root: str = "", repo_id: str = "") -> dict[str, Any]:
     """
     Returns a high-level overview of the ingested repository:
     language breakdown, top-level module count, class count,
@@ -135,15 +135,19 @@ def explore_architecture(repo_root: str = "") -> dict[str, Any]:
     Args:
         repo_root: Optional filter to scope results to a specific
                    repo path prefix. Leave empty for all ingested data.
+        repo_id: Optional repository namespace (from `graphrag ingest --repo-id`).
+                 Leave empty to search every ingested repository.
     """
     language_rows = _run_records(
         """
         MATCH (f:File)
-        WHERE $repo_root = "" OR f.path STARTS WITH $repo_root
+        WHERE ($repo_root = "" OR f.path STARTS WITH $repo_root)
+          AND ($repo_id = "" OR f.repo_id = $repo_id)
         RETURN f.language AS language, count(f) AS file_count
         ORDER BY file_count DESC
         """,
         repo_root=repo_root,
+        repo_id=repo_id,
     )
     if isinstance(language_rows, dict):
         return language_rows
@@ -151,10 +155,12 @@ def explore_architecture(repo_root: str = "") -> dict[str, Any]:
     class_total = _run_single(
         """
         MATCH (c:Class)
-        WHERE $repo_root = "" OR c.file STARTS WITH $repo_root
+        WHERE ($repo_root = "" OR c.file STARTS WITH $repo_root)
+          AND ($repo_id = "" OR c.repo_id = $repo_id)
         RETURN count(c) AS class_count
         """,
         repo_root=repo_root,
+        repo_id=repo_id,
     )
     if "error" in class_total:
         return class_total
@@ -162,10 +168,12 @@ def explore_architecture(repo_root: str = "") -> dict[str, Any]:
     method_total = _run_single(
         """
         MATCH (m:Method)
-        WHERE $repo_root = "" OR m.file STARTS WITH $repo_root
+        WHERE ($repo_root = "" OR m.file STARTS WITH $repo_root)
+          AND ($repo_id = "" OR m.repo_id = $repo_id)
         RETURN count(m) AS method_count
         """,
         repo_root=repo_root,
+        repo_id=repo_id,
     )
     if "error" in method_total:
         return method_total
@@ -173,10 +181,12 @@ def explore_architecture(repo_root: str = "") -> dict[str, Any]:
     endpoint_total = _run_single(
         """
         MATCH (e:Endpoint)
-        WHERE $repo_root = "" OR e.file STARTS WITH $repo_root
+        WHERE ($repo_root = "" OR e.file STARTS WITH $repo_root)
+          AND ($repo_id = "" OR e.repo_id = $repo_id)
         RETURN count(e) AS endpoint_count
         """,
         repo_root=repo_root,
+        repo_id=repo_id,
     )
     if "error" in endpoint_total:
         return endpoint_total
@@ -184,10 +194,12 @@ def explore_architecture(repo_root: str = "") -> dict[str, Any]:
     package_rows = _run_records(
         """
         MATCH (p:Package)
-        RETURN p.name AS package_name
-        ORDER BY p.name
+        WHERE $repo_id = "" OR p.repo_id = $repo_id
+        RETURN DISTINCT p.name AS package_name
+        ORDER BY package_name
         LIMIT 20
-        """
+        """,
+        repo_id=repo_id,
     )
     if isinstance(package_rows, dict):
         return package_rows
@@ -214,21 +226,25 @@ def explore_architecture(repo_root: str = "") -> dict[str, Any]:
             if row.get("package_name") is not None
         ],
         "repo_root": repo_root or "all",
+        "repo_id": repo_id or "all",
     }
 
 
 @mcp.tool()
-def find_by_fqn(fqn: str) -> dict[str, Any]:
+def find_by_fqn(fqn: str, repo_id: str = "") -> dict[str, Any]:
     """
     Locate a class or method by fully-qualified name and return its core metadata.
 
     Args:
         fqn: Fully-qualified class or method name to search for.
+        repo_id: Optional repository namespace (from `graphrag ingest --repo-id`).
+                 Leave empty to search every ingested repository.
     """
     node = _run_single(
         """
         MATCH (n)
         WHERE (n:Class OR n:Method) AND n.fqn = $fqn
+          AND ($repo_id = "" OR n.repo_id = $repo_id)
         RETURN labels(n)[0] AS node_type,
                n.fqn AS fqn,
                n.name AS name,
@@ -238,6 +254,7 @@ def find_by_fqn(fqn: str) -> dict[str, Any]:
         LIMIT 1
         """,
         fqn=fqn,
+        repo_id=repo_id,
     )
     if "error" in node:
         return node
@@ -247,11 +264,13 @@ def find_by_fqn(fqn: str) -> dict[str, Any]:
     callers = _run_records(
         """
         MATCH (caller:Method)-[:CALLS]->(target:Method {fqn: $fqn})
+        WHERE $repo_id = "" OR target.repo_id = $repo_id
         RETURN caller.fqn AS fqn, caller.name AS name, caller.file AS file, caller.line AS line
         ORDER BY caller.fqn
         LIMIT 20
         """,
         fqn=fqn,
+        repo_id=repo_id,
     )
     if isinstance(callers, dict):
         return callers
@@ -259,11 +278,13 @@ def find_by_fqn(fqn: str) -> dict[str, Any]:
     callees = _run_records(
         """
         MATCH (source:Method {fqn: $fqn})-[:CALLS]->(callee:Method)
+        WHERE $repo_id = "" OR source.repo_id = $repo_id
         RETURN callee.fqn AS fqn, callee.name AS name, callee.file AS file, callee.line AS line
         ORDER BY callee.fqn
         LIMIT 20
         """,
         fqn=fqn,
+        repo_id=repo_id,
     )
     if isinstance(callees, dict):
         return callees
@@ -300,12 +321,14 @@ def find_by_fqn(fqn: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-def search_ontology(keyword: str = "") -> dict[str, Any]:
+def search_ontology(keyword: str = "", repo_id: str = "") -> dict[str, Any]:
     """
     Search across files, classes, methods, endpoints, and packages.
 
     Args:
         keyword: Optional search term matched against key graph entities.
+        repo_id: Optional repository namespace (from `graphrag ingest --repo-id`).
+                 Leave empty to search every ingested repository.
     """
     query = keyword.strip()
     if not query:
@@ -318,10 +341,11 @@ def search_ontology(keyword: str = "") -> dict[str, Any]:
     rows = _run_records(
         """
         MATCH (n)
-        WHERE (n:File AND (n.path CONTAINS $keyword OR coalesce(n.module_name, "") CONTAINS $keyword))
+        WHERE ((n:File AND (n.path CONTAINS $keyword OR coalesce(n.module_name, "") CONTAINS $keyword))
            OR ((n:Class OR n:Method) AND (n.name CONTAINS $keyword OR n.fqn CONTAINS $keyword))
            OR (n:Endpoint AND n.path CONTAINS $keyword)
-           OR (n:Package AND n.name CONTAINS $keyword)
+           OR (n:Package AND n.name CONTAINS $keyword))
+          AND ($repo_id = "" OR n.repo_id = $repo_id)
         RETURN labels(n)[0] AS node_type,
                coalesce(n.fqn, n.path, n.name) AS identifier,
                n.name AS name,
@@ -332,6 +356,7 @@ def search_ontology(keyword: str = "") -> dict[str, Any]:
         LIMIT 50
         """,
         keyword=query,
+        repo_id=repo_id,
     )
     if isinstance(rows, dict):
         return rows
@@ -355,7 +380,7 @@ def search_ontology(keyword: str = "") -> dict[str, Any]:
 
 
 @mcp.tool()
-def get_file_context(file_path: str) -> dict[str, Any]:
+def get_file_context(file_path: str, repo_id: str = "") -> dict[str, Any]:
     """
     Returns all classes, methods, imports, and immediate call edges
     for a specific file. Use this to understand what a file does
@@ -364,11 +389,14 @@ def get_file_context(file_path: str) -> dict[str, Any]:
     Args:
         file_path: Relative or absolute path to the source file.
                    Partial paths are matched with CONTAINS.
+        repo_id: Optional repository namespace (from `graphrag ingest --repo-id`).
+                 Leave empty to search every ingested repository.
     """
     file_metadata = _run_single(
         """
         MATCH (f:File)
         WHERE f.path CONTAINS $file_path
+          AND ($repo_id = "" OR f.repo_id = $repo_id)
         RETURN f.path AS path,
                f.language AS language,
                f.module_name AS module_name,
@@ -376,6 +404,7 @@ def get_file_context(file_path: str) -> dict[str, Any]:
         LIMIT 1
         """,
         file_path=file_path,
+        repo_id=repo_id,
     )
     if "error" in file_metadata:
         return file_metadata
@@ -386,10 +415,12 @@ def get_file_context(file_path: str) -> dict[str, Any]:
         """
         MATCH (f:File)-[:CONTAINS]->(c:Class)
         WHERE f.path CONTAINS $file_path
+          AND ($repo_id = "" OR f.repo_id = $repo_id)
         RETURN c.fqn AS fqn, c.name AS name, c.line AS line
         ORDER BY c.line
         """,
         file_path=file_path,
+        repo_id=repo_id,
     )
     if isinstance(class_rows, dict):
         return class_rows
@@ -398,6 +429,7 @@ def get_file_context(file_path: str) -> dict[str, Any]:
         """
         MATCH (f:File)-[:CONTAINS*1..2]->(m:Method)
         WHERE f.path CONTAINS $file_path
+          AND ($repo_id = "" OR f.repo_id = $repo_id)
         OPTIONAL MATCH (m)-[:CALLS]->(callee:Method)
         RETURN m.fqn AS fqn,
                m.name AS name,
@@ -407,6 +439,7 @@ def get_file_context(file_path: str) -> dict[str, Any]:
         ORDER BY m.line
         """,
         file_path=file_path,
+        repo_id=repo_id,
     )
     if isinstance(method_rows, dict):
         return method_rows
@@ -415,10 +448,12 @@ def get_file_context(file_path: str) -> dict[str, Any]:
         """
         MATCH (f:File)-[:IMPORTS]->(target)
         WHERE f.path CONTAINS $file_path
+          AND ($repo_id = "" OR f.repo_id = $repo_id)
         RETURN labels(target)[0] AS target_type,
                coalesce(target.path, target.name) AS target_name
         """,
         file_path=file_path,
+        repo_id=repo_id,
     )
     if isinstance(import_rows, dict):
         return import_rows
@@ -459,7 +494,7 @@ def get_file_context(file_path: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-def find_endpoints(keyword: str = "") -> dict[str, Any]:
+def find_endpoints(keyword: str = "", repo_id: str = "") -> dict[str, Any]:
     """
     Find all HTTP endpoints in the ingested codebase.
     Optionally filter by a keyword matched against the path or handler name.
@@ -467,14 +502,17 @@ def find_endpoints(keyword: str = "") -> dict[str, Any]:
     Args:
         keyword: Optional search term. Matches against endpoint path
                  and handler FQN. Leave empty to list all endpoints.
+        repo_id: Optional repository namespace (from `graphrag ingest --repo-id`).
+                 Leave empty to search every ingested repository.
     """
     endpoint_rows = _run_records(
         """
         MATCH (m:Method)-[:HANDLES]->(e:Endpoint)
-        WHERE $keyword = ""
+        WHERE ($keyword = ""
               OR e.path CONTAINS $keyword
               OR m.name CONTAINS $keyword
-              OR m.fqn CONTAINS $keyword
+              OR m.fqn CONTAINS $keyword)
+          AND ($repo_id = "" OR m.repo_id = $repo_id)
         RETURN e.path AS path,
                e.http_method AS http_method,
                m.fqn AS handler_fqn,
@@ -485,6 +523,7 @@ def find_endpoints(keyword: str = "") -> dict[str, Any]:
         ORDER BY e.path, e.http_method
         """,
         keyword=keyword,
+        repo_id=repo_id,
     )
     if isinstance(endpoint_rows, dict):
         return endpoint_rows
@@ -513,6 +552,7 @@ def trace_execution_flow(
     fqn: str,
     max_depth: int = 5,
     min_confidence: float = 0.4,
+    repo_id: str = "",
 ) -> dict[str, Any]:
     """
     Trace all downstream function calls from a given method.
@@ -523,12 +563,15 @@ def trace_execution_flow(
         fqn: Fully-qualified name of the starting method.
         max_depth: Maximum call depth to traverse (default: 5).
         min_confidence: Minimum edge confidence to include (default: 0.4).
+        repo_id: Optional repository namespace (from `graphrag ingest --repo-id`).
+                 Leave empty to search every ingested repository.
     """
     depth_limit = _safe_depth(max_depth, default=5)
     rows = _run_records(
         f"""
         MATCH path = (start:Method {{fqn: $fqn}})-[:CALLS*1..{depth_limit}]->(callee:Method)
         WHERE ALL(r IN relationships(path) WHERE r.confidence >= $min_confidence)
+          AND ($repo_id = "" OR start.repo_id = $repo_id)
         WITH callee,
              relationships(path) AS rels,
              length(path) AS depth
@@ -546,6 +589,7 @@ def trace_execution_flow(
         """,
         fqn=fqn,
         min_confidence=min_confidence,
+        repo_id=repo_id,
     )
     if isinstance(rows, dict):
         return rows
@@ -576,6 +620,7 @@ def analyze_blast_radius(
     max_depth: int = 5,
     min_confidence: float = 0.4,
     fan_out_threshold: int = 20,
+    repo_id: str = "",
 ) -> dict[str, Any]:
     """
     Find everything that will break if you change this method.
@@ -590,12 +635,15 @@ def analyze_blast_radius(
         fan_out_threshold: Skip nodes with more than this many outgoing
                            calls - they are utilities, not real dependents
                            (default: 20).
+        repo_id: Optional repository namespace (from `graphrag ingest --repo-id`).
+                 Leave empty to search every ingested repository.
     """
     depth_limit = _safe_depth(max_depth, default=5)
     method_rows = _run_records(
         f"""
         MATCH path = (caller:Method)-[:CALLS*1..{depth_limit}]->(target:Method {{fqn: $fqn}})
         WHERE ALL(r IN relationships(path) WHERE r.confidence >= $min_confidence)
+          AND ($repo_id = "" OR target.repo_id = $repo_id)
         WITH caller,
              length(path) AS depth,
              reduce(conf = 1.0, r IN relationships(path) | conf * r.confidence) AS path_confidence
@@ -615,6 +663,7 @@ def analyze_blast_radius(
         fqn=fqn,
         min_confidence=min_confidence,
         fan_out_threshold=fan_out_threshold,
+        repo_id=repo_id,
     )
     if isinstance(method_rows, dict):
         return method_rows
@@ -622,11 +671,13 @@ def analyze_blast_radius(
     frontend_rows = _run_records(
         """
         MATCH (rc:RouteCall)-[:ROUTES_TO]->(e:Endpoint)<-[:HANDLES]-(target:Method {fqn: $fqn})
+        WHERE $repo_id = "" OR target.repo_id = $repo_id
         RETURN rc.source_method_fqn AS source_fqn,
                rc.path AS api_path,
                rc.http_method AS http_method
         """,
         fqn=fqn,
+        repo_id=repo_id,
     )
     if isinstance(frontend_rows, dict):
         return frontend_rows
@@ -660,7 +711,7 @@ def analyze_blast_radius(
 
 
 @mcp.tool()
-def trace_network_boundary(path_or_method: str) -> dict[str, Any]:
+def trace_network_boundary(path_or_method: str, repo_id: str = "") -> dict[str, Any]:
     """
     Trace the complete request lifecycle from a frontend API call to
     its backend handler. Input either a URL path ("/api/users") or
@@ -671,13 +722,16 @@ def trace_network_boundary(path_or_method: str) -> dict[str, Any]:
     Args:
         path_or_method: Either a URL path like "/api/users" or a
                         method name/FQN from the frontend code.
+        repo_id: Optional repository namespace (from `graphrag ingest --repo-id`).
+                 Leave empty to search every ingested repository.
     """
     route_rows = _run_records(
         """
         MATCH (m:Method)-[:MAKES_CALL]->(rc:RouteCall)
-        WHERE rc.path CONTAINS $search_term
+        WHERE (rc.path CONTAINS $search_term
            OR m.name CONTAINS $search_term
-           OR m.fqn CONTAINS $search_term
+           OR m.fqn CONTAINS $search_term)
+          AND ($repo_id = "" OR m.repo_id = $repo_id)
         RETURN m.fqn AS source_fqn,
                m.name AS source_name,
                m.file AS source_file,
@@ -689,6 +743,7 @@ def trace_network_boundary(path_or_method: str) -> dict[str, Any]:
         LIMIT 10
         """,
         search_term=path_or_method,
+        repo_id=repo_id,
     )
     if isinstance(route_rows, dict):
         return route_rows
@@ -699,6 +754,7 @@ def trace_network_boundary(path_or_method: str) -> dict[str, Any]:
             """
             MATCH (rc:RouteCall {path: $path, http_method: $http_method})
                   -[r1:ROUTES_TO]->(e:Endpoint)<-[:HANDLES]-(handler:Method)
+            WHERE $repo_id = "" OR rc.repo_id = $repo_id
             RETURN e.path AS endpoint_path,
                    e.http_method AS endpoint_method,
                    r1.confidence AS stitch_confidence,
@@ -712,6 +768,7 @@ def trace_network_boundary(path_or_method: str) -> dict[str, Any]:
             """,
             path=route.get("route_path"),
             http_method=route.get("http_method"),
+            repo_id=repo_id,
         )
         if isinstance(backend_rows, dict):
             return backend_rows
@@ -720,6 +777,7 @@ def trace_network_boundary(path_or_method: str) -> dict[str, Any]:
             downstream_rows = _run_records(
                 """
                 MATCH (handler:Method {fqn: $handler_fqn})-[:CALLS*1..3]->(downstream:Method)
+                WHERE $repo_id = "" OR handler.repo_id = $repo_id
                 RETURN downstream.fqn AS fqn,
                        downstream.name AS name,
                        downstream.file AS file,
@@ -728,6 +786,7 @@ def trace_network_boundary(path_or_method: str) -> dict[str, Any]:
                 LIMIT 20
                 """,
                 handler_fqn=backend.get("handler_fqn"),
+                repo_id=repo_id,
             )
             if isinstance(downstream_rows, dict):
                 return downstream_rows
@@ -778,6 +837,7 @@ def trace_network_boundary(path_or_method: str) -> dict[str, Any]:
 def find_data_lineage(
     method_fqn: str,
     max_depth: int = 6,
+    repo_id: str = "",
 ) -> dict[str, Any]:
     """
     Trace where data goes after entering a method - follow the call
@@ -788,11 +848,14 @@ def find_data_lineage(
     Args:
         method_fqn: FQN of the entry point method (e.g. an API handler).
         max_depth: Maximum depth to trace downstream (default: 6).
+        repo_id: Optional repository namespace (from `graphrag ingest --repo-id`).
+                 Leave empty to search every ingested repository.
     """
     depth_limit = _safe_depth(max_depth, default=6)
     rows = _run_records(
         f"""
         MATCH path = (entry:Method {{fqn: $fqn}})-[:CALLS*1..{depth_limit}]->(node:Method)
+        WHERE $repo_id = "" OR entry.repo_id = $repo_id
         WITH node,
              length(path) AS depth,
              reduce(conf = 1.0, r IN relationships(path) | conf * r.confidence) AS path_confidence
@@ -807,6 +870,7 @@ def find_data_lineage(
         LIMIT 50
         """,
         fqn=method_fqn,
+        repo_id=repo_id,
     )
     if isinstance(rows, dict):
         return rows
@@ -835,7 +899,7 @@ def find_data_lineage(
 
 
 @mcp.tool()
-def find_circular_dependencies(scope: str = "") -> dict[str, Any]:
+def find_circular_dependencies(scope: str = "", repo_id: str = "") -> dict[str, Any]:
     """
     Find all circular import dependencies in the codebase.
     Circular deps cause import errors, tight coupling, and make
@@ -844,11 +908,14 @@ def find_circular_dependencies(scope: str = "") -> dict[str, Any]:
     Args:
         scope: Optional file path prefix to limit the search scope.
                Leave empty to check the entire codebase.
+        repo_id: Optional repository namespace (from `graphrag ingest --repo-id`).
+                 Leave empty to search every ingested repository.
     """
     rows = _run_records(
         """
         MATCH (a:File)-[:IMPORTS*2..6]->(a)
-        WHERE $scope = "" OR a.path STARTS WITH $scope
+        WHERE ($scope = "" OR a.path STARTS WITH $scope)
+          AND ($repo_id = "" OR a.repo_id = $repo_id)
         WITH DISTINCT a
         MATCH (a)-[:IMPORTS]->(b:File)
         WHERE (b)-[:IMPORTS*1..5]->(a)
@@ -859,6 +926,7 @@ def find_circular_dependencies(scope: str = "") -> dict[str, Any]:
         LIMIT 50
         """,
         scope=scope,
+        repo_id=repo_id,
     )
     if isinstance(rows, dict):
         return rows
@@ -886,7 +954,7 @@ def find_circular_dependencies(scope: str = "") -> dict[str, Any]:
 
 
 @mcp.tool()
-def find_dead_code(scope: str = "") -> dict[str, Any]:
+def find_dead_code(scope: str = "", repo_id: str = "") -> dict[str, Any]:
     """
     Find all methods that are never called by anything.
     These are safe deletion candidates - they add complexity with
@@ -895,6 +963,8 @@ def find_dead_code(scope: str = "") -> dict[str, Any]:
 
     Args:
         scope: Optional file path prefix to limit search scope.
+        repo_id: Optional repository namespace (from `graphrag ingest --repo-id`).
+                 Leave empty to search every ingested repository.
     """
     rows = _run_records(
         """
@@ -908,6 +978,7 @@ def find_dead_code(scope: str = "") -> dict[str, Any]:
           AND NOT m.name STARTS WITH 'handle'
           AND NOT m.name STARTS WITH 'on_'
           AND ($scope = "" OR m.file STARTS WITH $scope)
+          AND ($repo_id = "" OR m.repo_id = $repo_id)
           AND NOT m.fqn STARTS WITH "unresolved."
         RETURN m.fqn AS fqn,
                m.name AS name,
@@ -918,6 +989,7 @@ def find_dead_code(scope: str = "") -> dict[str, Any]:
         LIMIT 100
         """,
         scope=scope,
+        repo_id=repo_id,
     )
     if isinstance(rows, dict):
         return rows
@@ -943,6 +1015,7 @@ def find_dead_code(scope: str = "") -> dict[str, Any]:
 def identify_god_classes(
     scope: str = "",
     threshold: int = 10,
+    repo_id: str = "",
 ) -> dict[str, Any]:
     """
     Find classes that do too much - high number of methods and
@@ -952,11 +1025,14 @@ def identify_god_classes(
     Args:
         scope: Optional file path prefix.
         threshold: Minimum method count to flag as god class (default: 10).
+        repo_id: Optional repository namespace (from `graphrag ingest --repo-id`).
+                 Leave empty to search every ingested repository.
     """
     rows = _run_records(
         """
         MATCH (c:Class)-[:CONTAINS]->(m:Method)
         WHERE ($scope = "" OR c.file STARTS WITH $scope)
+          AND ($repo_id = "" OR c.repo_id = $repo_id)
         WITH c, count(m) AS method_count
         WHERE method_count >= $threshold
         OPTIONAL MATCH (c)-[:CONTAINS]->(m2:Method)-[:CALLS]->(dep:Method)
@@ -974,6 +1050,7 @@ def identify_god_classes(
         """,
         scope=scope,
         threshold=threshold,
+        repo_id=repo_id,
     )
     if isinstance(rows, dict):
         return rows
@@ -1001,6 +1078,7 @@ def identify_god_classes(
 @mcp.tool()
 def check_architecture_drift(
     rules: list[dict[str, str]] | None = None,
+    repo_id: str = "",
 ) -> dict[str, Any]:
     """
     Check if any imports violate defined architectural layer rules.
@@ -1012,6 +1090,8 @@ def check_architecture_drift(
                {"from_layer": "db", "must_not_import": "ui"}
                Layer names are matched as path prefixes.
                If None, uses default rules.
+        repo_id: Optional repository namespace (from `graphrag ingest --repo-id`).
+                 Leave empty to search every ingested repository.
     """
     default_rules = [
         {"from_layer": "repository", "must_not_import": "controller"},
@@ -1030,6 +1110,7 @@ def check_architecture_drift(
             MATCH (a:File)-[:IMPORTS]->(b:File)
             WHERE a.path CONTAINS $from_layer
               AND b.path CONTAINS $must_not_import
+              AND ($repo_id = "" OR a.repo_id = $repo_id)
             RETURN a.path AS violating_file,
                    b.path AS imported_file
             ORDER BY a.path
@@ -1037,6 +1118,7 @@ def check_architecture_drift(
             """,
             from_layer=rule["from_layer"],
             must_not_import=rule["must_not_import"],
+            repo_id=repo_id,
         )
         if isinstance(rows, dict):
             return rows
@@ -1058,7 +1140,7 @@ def check_architecture_drift(
 
 
 @mcp.tool()
-def map_third_party_deps(package_name: str) -> dict[str, Any]:
+def map_third_party_deps(package_name: str, repo_id: str = "") -> dict[str, Any]:
     """
     Find every internal method that touches a specific third-party
     package. Use this before upgrading or removing a dependency to
@@ -1067,11 +1149,14 @@ def map_third_party_deps(package_name: str) -> dict[str, Any]:
     Args:
         package_name: Name of the NPM/Pip/Cargo/Maven package.
                       Partial names work: "django" matches "django-rest".
+        repo_id: Optional repository namespace (from `graphrag ingest --repo-id`).
+                 Leave empty to search every ingested repository.
     """
     method_rows = _run_records(
         """
         MATCH (f:File)-[:IMPORTS]->(p:Package)
         WHERE p.name CONTAINS $package_name
+          AND ($repo_id = "" OR f.repo_id = $repo_id)
         WITH f
         MATCH (f)-[:CONTAINS*1..2]->(m:Method)
         RETURN DISTINCT m.fqn AS fqn,
@@ -1083,6 +1168,7 @@ def map_third_party_deps(package_name: str) -> dict[str, Any]:
         LIMIT 100
         """,
         package_name=package_name,
+        repo_id=repo_id,
     )
     if isinstance(method_rows, dict):
         return method_rows
@@ -1091,10 +1177,12 @@ def map_third_party_deps(package_name: str) -> dict[str, Any]:
         """
         MATCH (f:File)-[:IMPORTS]->(p:Package)
         WHERE p.name CONTAINS $package_name
+          AND ($repo_id = "" OR f.repo_id = $repo_id)
         RETURN count(DISTINCT f) AS affected_files,
                collect(DISTINCT p.name) AS matched_packages
         """,
         package_name=package_name,
+        repo_id=repo_id,
     )
     if "error" in summary:
         return summary
@@ -1119,7 +1207,7 @@ def map_third_party_deps(package_name: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-def find_interface_violations(scope: str = "") -> dict[str, Any]:
+def find_interface_violations(scope: str = "", repo_id: str = "") -> dict[str, Any]:
     """
     Find classes that are supposed to implement an interface/abstract
     class but are missing required methods. These are contract violations
@@ -1127,16 +1215,20 @@ def find_interface_violations(scope: str = "") -> dict[str, Any]:
 
     Args:
         scope: Optional file path prefix.
+        repo_id: Optional repository namespace (from `graphrag ingest --repo-id`).
+                 Leave empty to search every ingested repository.
     """
     rows = _run_records(
         """
         MATCH (interface:Class {is_interface: true})-[:CONTAINS]->(im:Method)
         WHERE ($scope = "" OR interface.file STARTS WITH $scope)
+          AND ($repo_id = "" OR interface.repo_id = $repo_id)
         WITH interface, im
         WHERE NOT EXISTS {
             MATCH (concrete:Class {is_interface: false})-[:CONTAINS]->(cm:Method)
             WHERE cm.name = im.name
               AND concrete.name <> interface.name
+              AND concrete.repo_id = interface.repo_id
         }
         RETURN interface.fqn AS interface_fqn,
                interface.name AS interface_name,
@@ -1147,6 +1239,7 @@ def find_interface_violations(scope: str = "") -> dict[str, Any]:
         LIMIT 50
         """,
         scope=scope,
+        repo_id=repo_id,
     )
     if isinstance(rows, dict):
         return rows
@@ -1188,6 +1281,7 @@ def _result_to_dict(result: Any, keys: list[str]) -> dict[str, Any]:
 def estimate_migration_cost(
     from_package: str,
     to_package: str = "",
+    repo_id: str = "",
 ) -> dict[str, Any]:
     """
     Estimate the effort required to migrate away from a package.
@@ -1197,11 +1291,14 @@ def estimate_migration_cost(
     Args:
         from_package: The package you want to migrate away from.
         to_package: Optional replacement package name (just for labeling).
+        repo_id: Optional repository namespace (from `graphrag ingest --repo-id`).
+                 Leave empty to search every ingested repository.
     """
     summary = _run_single(
         """
         MATCH (f:File)-[:IMPORTS]->(p:Package)
         WHERE p.name CONTAINS $from_package
+          AND ($repo_id = "" OR f.repo_id = $repo_id)
         WITH collect(DISTINCT f) AS affected_files,
              count(DISTINCT f) AS file_count
         UNWIND affected_files AS f
@@ -1211,6 +1308,7 @@ def estimate_migration_cost(
                collect(DISTINCT f.path)[..20] AS sample_files
         """,
         from_package=from_package,
+        repo_id=repo_id,
     )
     if "error" in summary:
         return summary
@@ -1219,11 +1317,13 @@ def estimate_migration_cost(
         """
         MATCH (f:File)-[:IMPORTS]->(p:Package)
         WHERE p.name CONTAINS $from_package
+          AND ($repo_id = "" OR f.repo_id = $repo_id)
         WITH f
         MATCH (f)-[:CONTAINS*1..2]->(m:Method)<-[:CALLS]-(caller:Method)
         RETURN count(DISTINCT caller) AS dependent_callers
         """,
         from_package=from_package,
+        repo_id=repo_id,
     )
     if "error" in callers:
         return callers
@@ -1247,7 +1347,7 @@ def estimate_migration_cost(
 
 
 @mcp.tool()
-def safe_write_file(file_path: str, content: str) -> dict[str, Any]:
+def safe_write_file(file_path: str, content: str, repo_id: str = "default") -> dict[str, Any]:
     """
     Write code to a file - but validate syntax with Tree-sitter first.
     If the code has syntax errors, it is REJECTED and nothing is written.
@@ -1257,15 +1357,16 @@ def safe_write_file(file_path: str, content: str) -> dict[str, Any]:
     Args:
         file_path: Absolute or relative path to write to.
         content: The complete file content to write.
+        repo_id: Repository namespace whose graph is updated (default: "default").
     """
     return _result_to_dict(
-        _safe_write_file_impl(file_path, content),
+        _safe_write_file_impl(file_path, content, repo_id=repo_id),
         ["success", "file_path", "message", "syntax_errors", "graph_updated"],
     )
 
 
 @mcp.tool()
-def auto_sync_graph(file_path: str) -> dict[str, Any]:
+def auto_sync_graph(file_path: str, repo_id: str = "default") -> dict[str, Any]:
     """
     Re-parse a single file and patch the graph with only the changes.
     Called automatically after safe_write_file. Can also be called
@@ -1273,9 +1374,10 @@ def auto_sync_graph(file_path: str) -> dict[str, Any]:
 
     Args:
         file_path: Path to the file that was modified.
+        repo_id: Repository namespace whose graph is updated (default: "default").
     """
     return _result_to_dict(
-        _auto_sync_graph_impl(file_path),
+        _auto_sync_graph_impl(file_path, repo_id=repo_id),
         ["file_path", "nodes_added", "nodes_removed", "nodes_updated", "edges_added", "git_sha"],
     )
 
@@ -1287,7 +1389,7 @@ _WRITE_KEYWORD_RE = re.compile(
 
 
 @mcp.tool()
-def query_graph_raw(cypher: str) -> dict[str, Any]:
+def query_graph_raw(cypher: str, repo_id: str = "") -> dict[str, Any]:
     """
     Execute a raw read-only Cypher query against the graph.
     Escape hatch for power users and complex queries not covered
@@ -1295,6 +1397,8 @@ def query_graph_raw(cypher: str) -> dict[str, Any]:
 
     Args:
         cypher: A read-only Cypher query string.
+        repo_id: Passed to the query as the $repo_id parameter, e.g.
+                 MATCH (m:Method {repo_id: $repo_id}) RETURN m.fqn
     """
     # Primary guard: the query runs in a READ-mode transaction, so Neo4j itself
     # refuses writes. This word-boundary check is a second layer that gives a
@@ -1307,7 +1411,7 @@ def query_graph_raw(cypher: str) -> dict[str, Any]:
             )
         }
 
-    rows = _run_records_read_only(cypher)
+    rows = _run_records_read_only(cypher, repo_id=repo_id)
     if isinstance(rows, dict):
         return rows
 
@@ -1328,6 +1432,7 @@ def _pascal_case(value: str) -> str:
 def scaffold_polyglot_feature(
     feature_name: str,
     stack: str = "fastapi+react",
+    repo_id: str = "",
 ) -> dict[str, Any]:
     """
     Generate boilerplate for a new full-stack feature based on
@@ -1338,6 +1443,8 @@ def scaffold_polyglot_feature(
         feature_name: Name of the feature e.g. "Payment", "Notification"
         stack: Stack to generate for. Options:
                "fastapi+react" (default), "express+react", "spring+react"
+        repo_id: Optional repository namespace (from `graphrag ingest --repo-id`).
+                 Leave empty to search every ingested repository.
     """
     backend_lang_by_stack = {
         "fastapi+react": "python",
@@ -1349,11 +1456,13 @@ def scaffold_polyglot_feature(
         """
         MATCH (m:Method)-[:HANDLES]->(e:Endpoint)
         WHERE e.language = $backend_lang
+          AND ($repo_id = "" OR m.repo_id = $repo_id)
         RETURN e.path AS path, e.http_method AS method,
                m.signature AS signature
         LIMIT 5
         """,
         backend_lang=backend_lang,
+        repo_id=repo_id,
     )
     if isinstance(patterns, dict):
         return patterns
@@ -1463,22 +1572,27 @@ def _class_name_from_fqn(method_fqn: str) -> str:
 
 
 @mcp.tool()
-def generate_test_suite(method_fqn: str) -> dict[str, Any]:
+def generate_test_suite(method_fqn: str, repo_id: str = "") -> dict[str, Any]:
     """
     Analyze a method's dependencies from the graph and generate
     a unit test file with mocks for every dependency.
 
     Args:
         method_fqn: FQN of the method to generate tests for.
+        repo_id: Optional repository namespace (from `graphrag ingest --repo-id`).
+                 Leave empty to search every ingested repository.
     """
     method_info = _run_single(
         """
         MATCH (m:Method {fqn: $fqn})
+        WHERE $repo_id = "" OR m.repo_id = $repo_id
         RETURN m.name AS name, m.file AS file,
                m.language AS language, m.signature AS signature,
                m.source_code AS source_code
+        LIMIT 1
         """,
         fqn=method_fqn,
+        repo_id=repo_id,
     )
     if "error" in method_info:
         return method_info
@@ -1488,11 +1602,13 @@ def generate_test_suite(method_fqn: str) -> dict[str, Any]:
     dependencies = _run_records(
         """
         MATCH (m:Method {fqn: $fqn})-[:CALLS]->(dep:Method)
-        WHERE dep.resolved = true OR dep.resolved IS NULL
+        WHERE (dep.resolved = true OR dep.resolved IS NULL)
+          AND ($repo_id = "" OR m.repo_id = $repo_id)
         RETURN dep.fqn AS fqn, dep.name AS name
         LIMIT 20
         """,
         fqn=method_fqn,
+        repo_id=repo_id,
     )
     if isinstance(dependencies, dict):
         return dependencies
@@ -1570,7 +1686,7 @@ class Test{class_name}:
 
 
 @mcp.tool()
-def explain_change_history(file_path: str) -> dict[str, Any]:
+def explain_change_history(file_path: str, repo_id: str = "") -> dict[str, Any]:
     """
     Combine git blame data with graph complexity metrics to explain
     why a file or method is complex. Helps new developers understand
@@ -1578,6 +1694,8 @@ def explain_change_history(file_path: str) -> dict[str, Any]:
 
     Args:
         file_path: Path to the file to analyse.
+        repo_id: Optional repository namespace (from `graphrag ingest --repo-id`).
+                 Leave empty to search every ingested repository.
     """
     try:
         result = subprocess.run(
@@ -1596,11 +1714,13 @@ def explain_change_history(file_path: str) -> dict[str, Any]:
         """
         MATCH (f:File)-[:CONTAINS*1..2]->(m:Method)
         WHERE f.path CONTAINS $file_path
+          AND ($repo_id = "" OR f.repo_id = $repo_id)
         WITH count(m) AS method_count,
              avg(size([(m)-[:CALLS]->() | 1])) AS avg_outgoing_calls
         RETURN method_count, avg_outgoing_calls
         """,
         file_path=file_path,
+        repo_id=repo_id,
     )
     if "error" in metrics:
         return metrics
@@ -1609,12 +1729,14 @@ def explain_change_history(file_path: str) -> dict[str, Any]:
         """
         MATCH (caller:Method)-[:CALLS]->(m:Method)
         WHERE m.file CONTAINS $file_path
+          AND ($repo_id = "" OR m.repo_id = $repo_id)
         WITH m, count(caller) AS call_count
         RETURN m.name AS method_name, m.fqn AS fqn, call_count
         ORDER BY call_count DESC
         LIMIT 5
         """,
         file_path=file_path,
+        repo_id=repo_id,
     )
     if isinstance(hotspot_rows, dict):
         return hotspot_rows
@@ -1649,6 +1771,7 @@ def _mermaid_id(value: str) -> str:
 def generate_architecture_diagram(
     scope: str = "",
     diagram_type: str = "module",
+    repo_id: str = "",
 ) -> dict[str, Any]:
     """
     Generate a Mermaid diagram from the graph for a module or service.
@@ -1659,16 +1782,20 @@ def generate_architecture_diagram(
         diagram_type: "module" for file dependencies,
                       "class" for class hierarchy,
                       "endpoint" for API endpoint map.
+        repo_id: Optional repository namespace (from `graphrag ingest --repo-id`).
+                 Leave empty to search every ingested repository.
     """
     if diagram_type == "module":
         rows = _run_records(
             """
             MATCH (a:File)-[:IMPORTS]->(b:File)
             WHERE ($scope = "" OR a.path STARTS WITH $scope)
+              AND ($repo_id = "" OR a.repo_id = $repo_id)
             RETURN a.path AS from_path, b.path AS to_path
             LIMIT 30
             """,
             scope=scope,
+            repo_id=repo_id,
         )
         if isinstance(rows, dict):
             return rows
@@ -1688,10 +1815,12 @@ def generate_architecture_diagram(
             """
             MATCH (c:Class)-[:CONTAINS]->(m:Method)
             WHERE ($scope = "" OR c.file STARTS WITH $scope)
+              AND ($repo_id = "" OR c.repo_id = $repo_id)
             RETURN c.name AS class_name, collect(m.name)[..5] AS methods
             LIMIT 20
             """,
             scope=scope,
+            repo_id=repo_id,
         )
         if isinstance(rows, dict):
             return rows
@@ -1710,11 +1839,13 @@ def generate_architecture_diagram(
             """
             MATCH (m:Method)-[:HANDLES]->(e:Endpoint)
             WHERE ($scope = "" OR m.file STARTS WITH $scope)
+              AND ($repo_id = "" OR m.repo_id = $repo_id)
             RETURN e.http_method AS method, e.path AS path, m.name AS handler
             ORDER BY e.path
             LIMIT 30
             """,
             scope=scope,
+            repo_id=repo_id,
         )
         if isinstance(rows, dict):
             return rows
@@ -1742,7 +1873,7 @@ def generate_architecture_diagram(
 
 
 @mcp.tool()
-def summarize_module(module_path: str) -> dict[str, Any]:
+def summarize_module(module_path: str, repo_id: str = "") -> dict[str, Any]:
     """
     Generate a high-level summary of a module's responsibilities
     from its graph structure. Useful for quickly understanding an
@@ -1750,16 +1881,20 @@ def summarize_module(module_path: str) -> dict[str, Any]:
 
     Args:
         module_path: File path prefix for the module to summarize.
+        repo_id: Optional repository namespace (from `graphrag ingest --repo-id`).
+                 Leave empty to search every ingested repository.
     """
     file_rows = _run_records(
         """
         MATCH (f:File)
         WHERE f.path CONTAINS $module_path
+          AND ($repo_id = "" OR f.repo_id = $repo_id)
         RETURN f.path AS path, f.language AS language
         ORDER BY f.path
         LIMIT 20
         """,
         module_path=module_path,
+        repo_id=repo_id,
     )
     if isinstance(file_rows, dict):
         return file_rows
@@ -1769,6 +1904,7 @@ def summarize_module(module_path: str) -> dict[str, Any]:
         MATCH (caller:Method)-[:CALLS]->(m:Method)
         WHERE m.file CONTAINS $module_path
           AND NOT caller.file CONTAINS $module_path
+          AND ($repo_id = "" OR m.repo_id = $repo_id)
         WITH m, count(caller) AS external_callers
         RETURN m.name AS name, m.fqn AS fqn,
                m.signature AS signature, external_callers
@@ -1776,6 +1912,7 @@ def summarize_module(module_path: str) -> dict[str, Any]:
         LIMIT 10
         """,
         module_path=module_path,
+        repo_id=repo_id,
     )
     if isinstance(interface_rows, dict):
         return interface_rows
@@ -1784,6 +1921,7 @@ def summarize_module(module_path: str) -> dict[str, Any]:
         """
         MATCH (f:File)-[:IMPORTS]->(dep)
         WHERE f.path CONTAINS $module_path
+          AND ($repo_id = "" OR f.repo_id = $repo_id)
         RETURN DISTINCT
             labels(dep)[0] AS dep_type,
             coalesce(dep.name, dep.path) AS dep_name
@@ -1791,6 +1929,7 @@ def summarize_module(module_path: str) -> dict[str, Any]:
         LIMIT 20
         """,
         module_path=module_path,
+        repo_id=repo_id,
     )
     if isinstance(dependency_rows, dict):
         return dependency_rows
